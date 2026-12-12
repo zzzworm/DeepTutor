@@ -55,6 +55,7 @@ class CronOwner:
     user_id: str = ""  # chat: owning user
     is_admin: bool = True  # chat: scope restore
     session_id: str = ""  # chat: reply lands in this session
+    workspace_id: str = ""  # chat: the content workspace that stores the session
     language: str = "en"
     partner_id: str = ""  # partner: owning partner
     channel: str = ""  # partner: originating channel
@@ -133,7 +134,9 @@ def compute_next_run(schedule: CronSchedule, now_ms: int) -> int | None:
 
             from croniter import croniter
 
-            tz = ZoneInfo(schedule.tz) if schedule.tz else datetime.now().astimezone().tzinfo
+            # Without a tz, use naive server-local times. A fixed offset taken
+            # from "now" would put the first run after a DST change an hour off.
+            tz = ZoneInfo(schedule.tz) if schedule.tz else None
             base = datetime.fromtimestamp(now_ms / 1000, tz=tz)
             next_dt = croniter(schedule.expr, base).get_next(datetime)
             return int(next_dt.timestamp() * 1000)
@@ -260,6 +263,39 @@ class CronService:
         self._changed()
         return job
 
+    def edit_job(
+        self,
+        job_id: str,
+        *,
+        name: str,
+        message: str,
+        schedule: CronSchedule,
+        owner_key: str,
+        session_key: str,
+    ) -> None:
+        if not name.strip() or not message.strip():
+            raise ValueError("Task name and description are required.")
+        validate_schedule(schedule)
+
+        def edit(raw):
+            job = CronJob.from_dict(raw)
+            if (
+                job.owner.key != owner_key
+                or job.owner.session_key != session_key
+                or job.owner.channel != "web"
+            ):
+                raise KeyError(job_id)
+            job.name, job.message = name.strip(), message.strip()
+            if job.schedule != schedule:
+                job.schedule = schedule
+                job.delete_after_run = schedule.kind == "at"
+                job.state.next_run_at_ms = compute_next_run(schedule, _now_ms())
+            return asdict(job)
+
+        self.repository.change(job_id, edit)
+        self.reload()
+        self._changed()
+
     def list_jobs(self, owner_key: str | None = None) -> list[CronJob]:
         self._load()
         jobs = list(self._jobs.values())
@@ -357,8 +393,19 @@ class CronService:
     async def _tick(self) -> None:
         self._load()
         now = _now_ms()
-        for job in list(self._jobs.values()):
-            if not job.enabled or not job.state.next_run_at_ms:
+        due_ids = [
+            job.id
+            for job in self._jobs.values()
+            if job.enabled and job.state.next_run_at_ms and job.state.next_run_at_ms <= now
+        ]
+        for job_id in due_ids:
+            # Each run awaits a whole model turn, and any worker may cancel or
+            # edit a job meanwhile. Re-read the store before every run so a job
+            # that was cancelled, disabled or rescheduled since the tick began
+            # is judged by its current state, not by the tick's first snapshot.
+            self._load()
+            job = self._jobs.get(job_id)
+            if job is None or not job.enabled or not job.state.next_run_at_ms:
                 continue
             if job.state.next_run_at_ms > now:
                 continue
@@ -374,29 +421,30 @@ class CronService:
                 status, error = "error", f"{type(exc).__name__}: {exc}"
                 logger.exception("Cron job %s (%s) crashed", job.id, job.name)
 
-        job.state.last_run_at_ms = started
-        job.state.last_status = status
-        job.state.last_error = error
-        job.state.run_history.append(
-            CronRunRecord(
-                run_at_ms=started,
-                status=status,
-                duration_ms=_now_ms() - started,
-                error=error,
+        def finish(raw):
+            latest = CronJob.from_dict(raw)
+            latest.state.last_run_at_ms = started
+            latest.state.last_status = status
+            latest.state.last_error = error
+            latest.state.run_history.append(
+                CronRunRecord(
+                    run_at_ms=started, status=status, duration_ms=_now_ms() - started, error=error
+                )
             )
-        )
-        job.state.run_history = job.state.run_history[-_MAX_RUN_HISTORY:]
+            latest.state.run_history = latest.state.run_history[-_MAX_RUN_HISTORY:]
+            if latest.schedule == job.schedule:
+                if latest.delete_after_run or latest.schedule.kind == "at":
+                    return None
+                latest.state.next_run_at_ms = compute_next_run(latest.schedule, _now_ms())
+                if latest.state.next_run_at_ms is None:
+                    return None
+            return asdict(latest)
 
-        if job.delete_after_run or job.schedule.kind == "at":
-            self._jobs.pop(job.id, None)
-            self.repository.delete(job.id)
-        else:
-            job.state.next_run_at_ms = compute_next_run(job.schedule, _now_ms())
-            if job.state.next_run_at_ms is None:
-                self._jobs.pop(job.id, None)
-                self.repository.delete(job.id)
-            else:
-                self.repository.upsert(asdict(job))
+        try:
+            self.repository.change(job.id, finish)
+        except KeyError:
+            pass  # The job was cancelled while running.
+        self.reload()
         self._changed()
 
 

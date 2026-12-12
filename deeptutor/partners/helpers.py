@@ -4,6 +4,10 @@ from datetime import datetime
 from pathlib import Path
 import re
 
+from deeptutor.utils.filenames import safe_filename as safe_filename
+
+_TABLE_PIPE_RE = re.compile(r"(?<!\\)(\\*)\|")
+
 
 def detect_image_mime(data: bytes) -> str | None:
     """Detect image MIME type from magic bytes, ignoring file extension."""
@@ -27,16 +31,6 @@ def ensure_dir(path: Path) -> Path:
 def timestamp() -> str:
     """Current ISO timestamp."""
     return datetime.now().isoformat()
-
-
-_UNSAFE_CHARS = re.compile(r'[<>:"/\\|?*]')
-_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
-
-
-def safe_filename(name: str) -> str:
-    """Replace unsafe path / control characters; ``.`` / ``..`` become empty."""
-    cleaned = _CONTROL_CHARS.sub("", _UNSAFE_CHARS.sub("_", name or "")).strip().strip(".")
-    return cleaned
 
 
 def split_message(content: str, max_len: int = 2000) -> list[str]:
@@ -84,9 +78,23 @@ def split_markdown_table_row(line: str) -> list[str]:
     line = line.strip()
     if line.startswith("|"):
         line = line[1:]
-    if line.endswith("|"):
-        line = line[:-1]
-    return [cell.strip() for cell in line.split("|")]
+    cells: list[str] = []
+    parts: list[str] = []
+    start = 0
+    for pipe in _TABLE_PIPE_RE.finditer(line):
+        backslashes = len(pipe[1])
+        parts.append(line[start : pipe.start()])
+        parts.append("\\" * (backslashes // 2))
+        start = pipe.end()
+        if backslashes % 2:
+            parts.append("|")
+        else:
+            cells.append("".join(parts).strip())
+            parts.clear()
+    if parts or start < len(line) or not cells:
+        parts.append(line[start:])
+        cells.append("".join(parts).strip())
+    return cells
 
 
 def is_markdown_table_separator_row(cells: list[str]) -> bool:

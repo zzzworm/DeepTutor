@@ -25,6 +25,12 @@ _FIGURE = re.compile(r"(?:fig(?:ure)?\.?|图|圖|table|表)\s*([0-9]+(?:[.\-][0-
 _PAGE = re.compile(r"(?:page|p\.|第)\s*(\d+)\s*(?:页|頁)?", re.I)
 
 
+def page_reference(text: str) -> int | None:
+    """Return the first page reference recognized by visual inspection."""
+    match = _PAGE.search(text)
+    return int(match.group(1)) if match else None
+
+
 def figure_labels(text: str) -> list[str]:
     return list(dict.fromkeys(m.group(1).casefold() for m in _FIGURE.finditer(text)))
 
@@ -213,6 +219,34 @@ def retrieve_visual(
     source_hash: str = "",
 ) -> VisualEvidence:
     """Exact references are resolved strictly; ambiguity never becomes similarity."""
+    # Lookup, source validation and pixels must observe the same raw/manifest
+    # transaction. Async callers offload this entire synchronous operation.
+    with VisualAssetStore(kb_dir).transaction():
+        return _retrieve_visual(
+            kb_dir,
+            kb_name,
+            query=query,
+            source_path=source_path,
+            asset_id=asset_id,
+            figure=figure,
+            page=page,
+            region=region,
+            source_hash=source_hash,
+        )
+
+
+def _retrieve_visual(
+    kb_dir: Path,
+    kb_name: str,
+    *,
+    query: str,
+    source_path: str,
+    asset_id: str,
+    figure: str,
+    page: int | None,
+    region: list[float] | None,
+    source_hash: str,
+) -> VisualEvidence:
     store = VisualAssetStore(kb_dir)
     records = store._read_manifest()
     explicit_labels = figure_labels(figure)
@@ -232,8 +266,7 @@ def retrieve_visual(
                 error="multiple_references",
             )
         label = labels[0] if labels else ""
-        match = _PAGE.search(query)
-        page = int(match.group(1)) if match else None
+        page = page_reference(query)
     candidates = [
         r
         for key, r in records.items()

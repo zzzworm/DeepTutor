@@ -26,6 +26,7 @@ text keeps an unnumbered note so their existence is not silently erased.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 import io
 import logging
@@ -34,9 +35,13 @@ import re
 from typing import Any
 import zipfile
 
-from defusedxml import ElementTree as DefusedElementTree
-
 logger = logging.getLogger(__name__)
+
+# Office Open XML math namespace used while walking DOCX paragraphs. Keeping
+# the namespace separate from the local tag name is essential: both ordinary
+# Word runs and Office Math runs use a ``t`` leaf, but only the latter carries
+# structural meaning that must be rendered by its parents.
+MATH_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 
 # ---------------------------------------------------------------------------
 # Budgets. Defaults serve the chat-attachment path; the reading-area ingest
@@ -257,8 +262,195 @@ def _local_name(tag: Any) -> str:
     return tag if isinstance(tag, str) else ""
 
 
+def _namespace(tag: Any) -> str:
+    """Return the namespace URI from an ElementTree expanded tag."""
+    if isinstance(tag, str) and tag.startswith("{") and "}" in tag:
+        return tag[1:].split("}", 1)[0]
+    return ""
+
+
 def _parse_xml(raw: bytes) -> Any:
+    from defusedxml import ElementTree as DefusedElementTree
+
     return DefusedElementTree.fromstring(raw)
+
+
+def _child_with_local_name(node: Any, name: str) -> Any | None:
+    """Return the first direct child whose expanded tag has *name*."""
+    return next((child for child in node if _local_name(child.tag) == name), None)
+
+
+def _attribute_with_local_name(node: Any, name: str) -> str:
+    """Read an attribute without coupling the parser to an OOXML prefix."""
+    for key, value in node.attrib.items():
+        if _local_name(key) == name:
+            return str(value)
+    return ""
+
+
+def _omml_leaf_text(node: Any) -> str:
+    """Flatten only math leaves, for an explicit unsupported-node warning."""
+    return "".join(
+        child.text or ""
+        for child in node.iter()
+        if _namespace(child.tag) == MATH_NS and _local_name(child.tag) == "t"
+    ).strip()
+
+
+def _omml_children(node: Any) -> str:
+    return "".join(_render_omml(child) for child in node)
+
+
+def _omml_argument(node: Any, name: str) -> str:
+    child = _child_with_local_name(node, name)
+    return _render_omml(child).strip() if child is not None else ""
+
+
+def _omml_property(node: Any, property_name: str, value_name: str, default: str = "") -> str:
+    """Return one ``m:val``-style value from a direct OMML property child."""
+    properties = _child_with_local_name(node, property_name)
+    value_node = _child_with_local_name(properties, value_name) if properties is not None else None
+    return _attribute_with_local_name(value_node, "val") if value_node is not None else default
+
+
+def _math_atom(text: str, *, script_operand: bool = False) -> str:
+    """Parenthesise a compound operand while leaving simple atoms readable."""
+    text = text.strip()
+    if not text:
+        return "?"
+    if script_operand and ("^" in text or "_" in text):
+        return f"({text})"
+    if re.fullmatch(r"[\w.]+(?:_[\w.]+)?(?:\^[\w.]+)?", text, flags=re.UNICODE):
+        return text
+    root = re.fullmatch(r"(?:sqrt|root)(\(.*\))", text)
+    grouped = root.group(1) if root else text
+    if grouped.startswith(("(", "[")):
+        opening, closing = ("(", ")") if grouped[0] == "(" else ("[", "]")
+        depth = 0
+        for index, char in enumerate(grouped):
+            if char == opening:
+                depth += 1
+            elif char == closing:
+                depth -= 1
+                if depth == 0:
+                    if index == len(grouped) - 1:
+                        return text
+                    break
+    return f"({text})"
+
+
+def _render_omml(node: Any) -> str:
+    """Render a supported Office Math subtree as unambiguous plain math.
+
+    This intentionally produces model-readable text rather than presentation
+    markup. Unsupported structural nodes are labelled with their leaf content
+    so a formula can never silently turn into a different, plausible problem.
+    """
+    if node is None:
+        return ""
+    name = _local_name(node.tag)
+    if _namespace(node.tag) != MATH_NS:
+        return "".join(render_docx_text(child) for child in node)
+
+    if name == "t":
+        return node.text or ""
+    if name.endswith("Pr") or name in {"ctrlPr", "degHide"}:
+        return ""
+    if name in {
+        "oMath",
+        "r",
+        "e",
+        "num",
+        "den",
+        "sup",
+        "sub",
+        "deg",
+        "lim",
+        "fName",
+    }:
+        return _omml_children(node)
+
+    if name == "oMathPara":
+        expression = _omml_children(node).strip()
+        return f"\n{expression}\n" if expression else ""
+
+    if name == "f":
+        numerator = _omml_argument(node, "num")
+        denominator = _omml_argument(node, "den")
+        return f"{_math_atom(numerator)}/{_math_atom(denominator)}"
+
+    if name == "sSup":
+        base = _omml_argument(node, "e")
+        exponent = _omml_argument(node, "sup")
+        return (
+            f"{_math_atom(base, script_operand=True)}^{_math_atom(exponent, script_operand=True)}"
+        )
+
+    if name == "sSub":
+        base = _omml_argument(node, "e")
+        subscript = _omml_argument(node, "sub")
+        return (
+            f"{_math_atom(base, script_operand=True)}_{_math_atom(subscript, script_operand=True)}"
+        )
+
+    if name == "sSubSup":
+        base = _omml_argument(node, "e")
+        subscript = _omml_argument(node, "sub")
+        exponent = _omml_argument(node, "sup")
+        return f"{_math_atom(base, script_operand=True)}_{_math_atom(subscript, script_operand=True)}^{_math_atom(exponent, script_operand=True)}"
+
+    if name == "rad":
+        expression = _omml_argument(node, "e")
+        degree = _omml_argument(node, "deg")
+        properties = _child_with_local_name(node, "radPr")
+        degree_hidden = (
+            _child_with_local_name(properties, "degHide") if properties is not None else None
+        )
+        hidden_value = (
+            _attribute_with_local_name(degree_hidden, "val").lower()
+            if degree_hidden is not None
+            else ""
+        )
+        if not degree or hidden_value in {"1", "true", "on"}:
+            return f"sqrt({expression or '?'})"
+        return f"root({degree}, {expression or '?'})"
+
+    if name == "d":
+        begin = _omml_property(node, "dPr", "begChr", "(")
+        end = _omml_property(node, "dPr", "endChr", ")")
+        separator = _omml_property(node, "dPr", "sepChr", "|")
+        expressions = [
+            _render_omml(child).strip() for child in node if _local_name(child.tag) == "e"
+        ]
+        content = separator.join(expression for expression in expressions if expression)
+        return f"{begin}{content}{end}"
+
+    flattened = _omml_leaf_text(node) or name
+    return f"[unsupported equation: {flattened}]"
+
+
+def render_docx_text(node: Any, *, nested_paragraphs: bool = True) -> str:
+    """Render text below one DOCX node without flattening OMML structure.
+
+    With
+    ``nested_paragraphs=False`` a paragraph inside ``node``, such as a text
+    box's, is left out: the caller reads it as a paragraph of its own.
+    """
+    name = _local_name(node.tag)
+    namespace = _namespace(node.tag)
+    if namespace == MATH_NS:
+        return _render_omml(node)
+    if name == "t":
+        return node.text or ""
+    if name == "tab":
+        return "\t"
+    if name in {"br", "cr"}:
+        return "\n"
+    return "".join(
+        render_docx_text(child, nested_paragraphs=nested_paragraphs)
+        for child in _docx_children(node)
+        if nested_paragraphs or _local_name(child.tag) != "p"
+    )
 
 
 def fit_inline_image(ext: str, data: bytes, *, max_edge: int) -> tuple[str, bytes]:
@@ -350,21 +542,12 @@ def extract_docx_rich(data: bytes, *, budget: ImageBudget | None = None) -> Docx
         root = _parse_xml(zf.read("word/document.xml"))
 
         paragraphs: list[str] = []
-        for node in root.iter():
-            if _local_name(node.tag) != "p":
-                continue
-            text_parts: list[str] = []
+        for node in docx_paragraphs(root):
             markers: list[str] = []
             seen_rids: set[str] = set()
-            for child in node.iter():
+            for child in _docx_walk(node, into_paragraphs=False):
                 name = _local_name(child.tag)
-                if name == "t" and child.text:
-                    text_parts.append(child.text)
-                elif name == "tab":
-                    text_parts.append("\t")
-                elif name in {"br", "cr"}:
-                    text_parts.append("\n")
-                elif name == "blip":
+                if name == "blip":
                     rid = _blip_embed_rid(child)
                     if not rid or rid in seen_rids:
                         continue
@@ -378,7 +561,7 @@ def extract_docx_rich(data: bytes, *, budget: ImageBudget | None = None) -> Docx
                             by_target[target] = image
                     if image is not None:
                         markers.append(build_marker(image))
-            paragraph = "".join(text_parts).strip()
+            paragraph = render_docx_text(node, nested_paragraphs=False).strip()
             if markers:
                 paragraph = (paragraph + "\n" if paragraph else "") + "\n".join(markers)
             if paragraph:
@@ -388,6 +571,46 @@ def extract_docx_rich(data: bytes, *, budget: ImageBudget | None = None) -> Docx
         paragraphs=tuple(paragraphs),
         collection=_collection_from(budget, images),
     )
+
+
+def _docx_children(node: Any) -> Iterator[Any]:
+    """Select one readable representation and skip tracked deletions and move origins."""
+    if _local_name(node.tag) == "AlternateContent":
+        fallback = None
+        for child in node:
+            name = _local_name(child.tag)
+            if name == "Choice" and any(
+                (_local_name(item.tag) == "t" and item.text) or _local_name(item.tag) == "blip"
+                for item in child.iter()
+            ):
+                yield child
+                return
+            if name == "Fallback":
+                fallback = child
+        if fallback is not None:
+            yield fallback
+        return
+    yield from (child for child in node if _local_name(child.tag) not in {"moveFrom", "del"})
+
+
+def docx_paragraphs(root: Any) -> Iterator[Any]:
+    """Iterate paragraphs, including text boxes, in the visible document."""
+    return (node for node in _docx_walk(root, into_paragraphs=True) if _local_name(node.tag) == "p")
+
+
+def _docx_walk(node: Any, *, into_paragraphs: bool) -> Iterator[Any]:
+    """Yield ``node`` and its descendants in document order.
+
+    With
+    ``into_paragraphs=False`` the walk does not enter a paragraph nested
+    inside ``node``: a text box's paragraphs sit inside the body paragraph
+    that anchors the box, and are emitted as paragraphs of their own.
+    """
+    yield node
+    for child in _docx_children(node):
+        if _local_name(child.tag) == "p" and not into_paragraphs:
+            continue
+        yield from _docx_walk(child, into_paragraphs=into_paragraphs)
 
 
 def _blip_embed_rid(blip: Any) -> str:
@@ -524,9 +747,10 @@ def _collect_shape_rich(
         if getattr(shape, "has_table", False):
             for row in shape.table.rows:
                 cells = [cell.text.strip() for cell in row.cells]
-                line = "\t".join(cell for cell in cells if cell)
-                if line:
-                    lines.append(line)
+                # Keep empty cells so each value stays under its column header;
+                # empty cells at the end of a row shift nothing, so they go.
+                if any(cells):
+                    lines.append("\t".join(cells).rstrip("\t"))
             continue
         text = getattr(shape, "text", "")
         if text and text.strip():
@@ -540,10 +764,7 @@ def _extract_pptx_rich_ooxml(data: bytes, *, budget: ImageBudget | None = None) 
     slides: list[str] = []
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         names = set(zf.namelist())
-        slide_members = sorted(
-            (name for name in names if _SLIDE_MEMBER_PATTERN.fullmatch(name)),
-            key=_natural_slide_key,
-        )
+        slide_members = ordered_pptx_slide_members(zf)
         for member in slide_members:
             rel_targets = _office_rels(zf, _rels_for(member))
             lines: list[str] = []
@@ -552,7 +773,16 @@ def _extract_pptx_rich_ooxml(data: bytes, *, budget: ImageBudget | None = None) 
             except Exception:
                 slides.append("")
                 continue
+            handled_blips: set[Any] = set()
             for node in root.iter():
+                if _local_name(node.tag) == "blip":
+                    if node not in handled_blips:
+                        image = _load_office_image(
+                            zf, names, rel_targets.get(_blip_embed_rid(node), ""), budget, images
+                        )
+                        if image is not None:
+                            lines.append(build_marker(image))
+                    continue
                 if _local_name(node.tag) != "p":
                     continue
                 text_parts: list[str] = []
@@ -567,6 +797,7 @@ def _extract_pptx_rich_ooxml(data: bytes, *, budget: ImageBudget | None = None) 
                     elif name in {"br", "cr"}:
                         text_parts.append("\n")
                     elif name == "blip":
+                        handled_blips.add(child)
                         rid = _blip_embed_rid(child)
                         if not rid or rid in seen_rids:
                             continue
@@ -587,6 +818,43 @@ def _extract_pptx_rich_ooxml(data: bytes, *, budget: ImageBudget | None = None) 
 
 
 _SLIDE_MEMBER_PATTERN = re.compile(r"ppt/slides/slide\d+\.xml")
+
+
+def ordered_pptx_slide_members(zf: zipfile.ZipFile) -> list[str]:
+    """Resolve slide parts in presentation order, with a metadata-free fallback."""
+    names = set(zf.namelist())
+    try:
+        root = _parse_xml(zf.read("ppt/presentation.xml"))
+    except Exception:
+        root = None
+    if root is not None and _local_name(root.tag) == "presentation":
+        slide_ids = [node for node in root.iter() if _local_name(node.tag) == "sldId"]
+        if not slide_ids:
+            return []
+        rels_member = "ppt/_rels/presentation.xml.rels"
+        try:
+            # An empty mapping can mean valid-but-unresolved relationships or
+            # unreadable metadata. Only unreadable metadata permits fallback.
+            _parse_xml(zf.read(rels_member))
+        except Exception:
+            pass
+        else:
+            targets = _office_rels(zf, rels_member)
+            ordered: list[str] = []
+            for node in slide_ids:
+                rid = node.get(
+                    "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+                )
+                target = targets.get(rid or "", "").lstrip("/")
+                if target in names:
+                    ordered.append(target)
+            return ordered
+    # Keep best-effort extraction for older/minimal archives without usable
+    # presentation metadata, rather than requiring python-pptx to read them.
+    return sorted(
+        (name for name in names if _SLIDE_MEMBER_PATTERN.fullmatch(name)),
+        key=_natural_slide_key,
+    )
 
 
 def _natural_slide_key(name: str) -> list[int]:
@@ -650,6 +918,12 @@ def extract_pdf_images(data: bytes, *, budget: ImageBudget | None = None) -> Pdf
                     if xref in rejected_xrefs:
                         continue
                     rejected_xrefs.add(xref)
+                    # Once full, count new figures from page metadata without
+                    # decoding them. Previously kept xrefs still map to this page.
+                    if budget.count >= budget.max_images:
+                        if info[2] >= 64 and info[3] >= 64:
+                            budget.skipped_budget += 1
+                        continue
                     try:
                         extracted = doc.extract_image(xref)
                     except Exception:
@@ -699,5 +973,6 @@ __all__ = [
     "reading_image_budget",
     "extract_docx_rich",
     "extract_pptx_rich",
+    "ordered_pptx_slide_members",
     "extract_pdf_images",
 ]

@@ -233,6 +233,7 @@ def test_next_objective_due_review_beats_new_ground():
 def test_due_reviews_order_by_forgetting_risk_before_priority():
     kp1, kp2 = _kp("kp_high", KnowledgeType.MEMORY), _kp("kp_low", KnowledgeType.MEMORY)
     progress = _progress(kp1, kp2)
+    progress.mastery_levels.update(kp_high=0.95, kp_low=0.95)
     now = time.time()
     progress.review_queue = [
         ReviewTask(
@@ -262,6 +263,30 @@ def test_due_reviews_order_by_forgetting_risk_before_priority():
     assert step.knowledge_point_id == "kp_high"
     assert step.forgetting_risk == 0.85
     assert "retrievability" in step.reason
+
+
+def test_unmastered_due_tasks_do_not_become_review_work():
+    kp = _kp("kp1", KnowledgeType.MEMORY)
+    progress = _progress(kp)
+    progress.quiz_attempts.append(
+        QuizAttempt(question_id="failed", knowledge_point_id="kp1", is_correct=False)
+    )
+    now = time.time()
+    progress.review_queue = [
+        ReviewTask(
+            id="r1",
+            knowledge_point_id="kp1",
+            knowledge_type=KnowledgeType.MEMORY,
+            due_at=now - 10,
+            priority=1,
+            state=RepetitionState(next_review_at=now - 10),
+        )
+    ]
+
+    assert policy.due_reviews(progress, now=now) == []
+    step = policy.next_objective(progress, now=now)
+    assert step.action == "practice"
+    assert step.knowledge_point_id == "kp1"
 
 
 def test_next_objective_complete_when_all_mastered():
@@ -376,6 +401,28 @@ def test_objective_report_gathers_the_whole_evidence_trail():
     assert "reason" in report["review"]
     assert report["review"]["desired_retention"] == 0.9
     assert [e["id"] for e in report["errors"]] == ["e1"]
+
+
+def test_objective_report_excludes_voided_attempts_and_preserves_partial_results():
+    kp = _kp("kp1", KnowledgeType.MEMORY)
+    progress = _progress(kp)
+    progress.quiz_attempts.append(
+        QuizAttempt(question_id="void", knowledge_point_id=kp.id, is_correct=True, voided=True)
+    )
+    report = policy.objective_report(progress, kp.id)
+    assert report["attempts"] == []
+    assert report["correct_count"] == 0
+    assert report["status"] == "new"
+
+    progress.quiz_attempts.append(
+        QuizAttempt(
+            question_id="partial", knowledge_point_id=kp.id, is_correct=False, result="partial"
+        )
+    )
+    report = policy.objective_report(progress, kp.id)
+    assert [attempt["result"] for attempt in report["attempts"]] == ["partial"]
+    assert report["correct_count"] == 0
+    assert report["status"] == "learning"
 
 
 def test_objective_report_carries_qualitative_evidence():

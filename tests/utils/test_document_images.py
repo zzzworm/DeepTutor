@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import random
+import zipfile
 
 from docx import Document as DocxDocument
 from docx.shared import Inches
@@ -27,6 +28,14 @@ from deeptutor.utils.document_images import (
     fit_inline_image,
     image_index_from_name,
     reading_image_budget,
+)
+from tests.docx_math_fixture import (
+    EXPECTED_CHAIN_PARAGRAPHS,
+    EXPECTED_EQUATION_PARAGRAPHS,
+    _fraction,
+    equation_chain_docx_bytes,
+    native_equation_docx_bytes,
+    unsupported_equation_docx_bytes,
 )
 
 
@@ -135,6 +144,99 @@ def test_docx_rich_repeats_marker_for_reused_target(png: bytes) -> None:
     assert len(markers) == 2
 
 
+def test_docx_rich_preserves_native_word_equation_structure() -> None:
+    rich = extract_docx_rich(native_equation_docx_bytes())
+
+    assert rich.paragraphs == EXPECTED_EQUATION_PARAGRAPHS
+
+
+def test_docx_rich_marks_unsupported_word_equation_instead_of_flattening() -> None:
+    rich = extract_docx_rich(unsupported_equation_docx_bytes())
+
+    assert rich.paragraphs == ("Unsupported: [unsupported equation: 12]",)
+
+
+def test_docx_rich_preserves_inline_display_delimiter_and_table_math() -> None:
+    rich = extract_docx_rich(equation_chain_docx_bytes())
+
+    assert rich.paragraphs == EXPECTED_CHAIN_PARAGRAPHS
+
+
+def test_docx_rich_keeps_text_equation_and_image_marker_order(png: bytes) -> None:
+    from docx.oxml import OxmlElement
+
+    doc = DocxDocument()
+    doc.add_paragraph("Before")
+    equation_paragraph = doc.add_paragraph("Equation: ")
+    math = OxmlElement("m:oMath")
+    math.append(_fraction("1", "2"))
+    equation_paragraph._p.append(math)
+    doc.add_picture(io.BytesIO(png), width=Inches(2))
+    doc.add_paragraph("After")
+    buffer = io.BytesIO()
+    doc.save(buffer)
+
+    rich = extract_docx_rich(buffer.getvalue())
+    text = "\n".join(rich.paragraphs)
+    marker = build_marker(rich.collection.images[0])
+
+    assert text.index("Before") < text.index("Equation: 1/2")
+    assert text.index("Equation: 1/2") < text.index(marker) < text.index("After")
+
+
+_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+
+def _docx_with_body(body: str) -> bytes:
+    """A minimal package holding only ``word/document.xml`` with ``body``."""
+    xml = (
+        f'<w:document xmlns:w="{_W}" xmlns:mc="{_MC}" '
+        'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" '
+        'xmlns:v="urn:schemas-microsoft-com:vml">'
+        f"<w:body>{body}</w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("word/document.xml", xml)
+    return buf.getvalue()
+
+
+def test_docx_rich_reads_text_box_once() -> None:
+    """A text box is its own paragraph; its VML fallback copy is not read."""
+    box = "<w:txbxContent><w:p><w:r><w:t>BOXTEXT</w:t></w:r></w:p></w:txbxContent>"
+    data = _docx_with_body(
+        "<w:p><w:r><w:t>body</w:t></w:r><w:r><mc:AlternateContent>"
+        f"<mc:Choice><wps:txbx>{box}</wps:txbx></mc:Choice>"
+        f"<mc:Fallback><v:textbox>{box}</v:textbox></mc:Fallback>"
+        "</mc:AlternateContent></w:r></w:p>"
+        "<w:p><w:r><w:t>after</w:t></w:r></w:p>"
+    )
+    assert extract_docx_rich(data).paragraphs == ("body", "BOXTEXT", "after")
+
+
+def test_docx_empty_choice_keeps_fallback_text() -> None:
+    from deeptutor.utils.document_extractor import _extract_docx_ooxml
+
+    data = _docx_with_body(
+        "<w:p><w:r><mc:AlternateContent><mc:Choice><wps:txbx/></mc:Choice>"
+        "<mc:Fallback><v:textbox><w:txbxContent><w:p><w:r><w:t>legacy</w:t></w:r></w:p>"
+        "</w:txbxContent></v:textbox></mc:Fallback></mc:AlternateContent></w:r></w:p>"
+    )
+    assert extract_docx_rich(data).paragraphs == ("legacy",)
+    assert _extract_docx_ooxml(data, "legacy.docx") == "legacy"
+
+
+def test_docx_rich_skips_the_old_place_of_moved_text() -> None:
+    data = _docx_with_body(
+        "<w:p><w:r><w:t>A </w:t></w:r>"
+        "<w:moveFrom><w:r><w:t>MOVED</w:t></w:r></w:moveFrom>"
+        "<w:r><w:t>B </w:t></w:r>"
+        "<w:moveTo><w:r><w:t>MOVED</w:t></w:r></w:moveTo></w:p>"
+    )
+    assert extract_docx_rich(data).paragraphs == ("A B MOVED",)
+
+
 # ---------------------------------------------------------------------------
 # PPTX
 # ---------------------------------------------------------------------------
@@ -239,6 +341,35 @@ def test_pdf_images_default_budget_caps_at_twelve(tmp_path) -> None:
     assert len(result.collection.images) == 12
     assert result.collection.skipped_budget == 2
     assert result.collection.skipped_page_budget == 0
+
+
+def test_pdf_image_cap_skips_decode_but_maps_repeated_images(monkeypatch) -> None:
+    pymupdf = pytest.importorskip("pymupdf")
+    rect = pymupdf.Rect(72, 72, 300, 220)
+    with pymupdf.open() as pdf:
+        kept = [
+            pdf.new_page().insert_image(rect, stream=_png_for_index(index)) for index in range(12)
+        ]
+        skipped = pdf.new_page().insert_image(rect, stream=_png_for_index(12))
+        last_page = pdf.new_page()
+        last_page.insert_image(rect, xref=kept[0])
+        last_page.insert_image(rect, xref=skipped)
+        data = pdf.tobytes()
+
+    decoded = []
+    extract_image = pymupdf.Document.extract_image
+
+    def track_decode(document, xref):
+        decoded.append(xref)
+        return extract_image(document, xref)
+
+    monkeypatch.setattr(pymupdf.Document, "extract_image", track_decode)
+    result = extract_pdf_images(data)
+
+    assert decoded == kept
+    assert len(result.collection.images) == 12
+    assert result.collection.skipped_budget == 1
+    assert result.page_map == tuple((i + 1, (i,)) for i in range(12)) + ((14, (0,)),)
 
 
 # ---------------------------------------------------------------------------
@@ -359,3 +490,40 @@ def test_scanned_page_rides_bounded_but_reads_whole(tmp_path) -> None:
         assert max(fitted.size) <= MAX_INLINE_IMAGE_EDGE
     with PILImage.open(io.BytesIO(stored[0].data)) as whole:
         assert max(whole.size) > MAX_INLINE_IMAGE_EDGE
+
+
+def test_nested_math_scripts_preserve_grouping():
+    from xml.etree import ElementTree as ET
+
+    from deeptutor.utils.document_images import MATH_NS, render_docx_text
+
+    inner = "<sSup><e><r><t>x</t></r></e><sup><r><t>a</t></r></sup></sSup>"
+    root = ET.fromstring(f'<sSup xmlns="{MATH_NS}"><e>{inner}</e><sup><r><t>b</t></r></sup></sSup>')
+    assert render_docx_text(root) == "(x^a)^b"
+
+
+def test_empty_math_delimiter_is_not_replaced_with_a_default():
+    from xml.etree import ElementTree as ET
+
+    from deeptutor.utils.document_images import MATH_NS, render_docx_text
+
+    root = ET.fromstring(
+        f'<d xmlns="{MATH_NS}" xmlns:m="{MATH_NS}"><dPr><begChr m:val="["/><endChr m:val=""/></dPr><e><r><t>x</t></r></e></d>'
+    )
+    assert render_docx_text(root) == "[x"
+
+
+@pytest.mark.parametrize("operand", ["sqrt(x) + sqrt(y)", "[x] + [y]"])
+def test_math_compound_delimited_operands_remain_grouped(operand):
+    from xml.etree import ElementTree as ET
+
+    from deeptutor.utils.document_images import MATH_NS, render_docx_text
+
+    node = ET.fromstring(
+        f'<f xmlns="{MATH_NS}"><num><r><t>1</t></r></num><den><r><t>{operand}</t></r></den></f>'
+    )
+    assert render_docx_text(node) == f"1/({operand})"
+    node = ET.fromstring(
+        f'<sSup xmlns="{MATH_NS}"><e><r><t>z</t></r></e><sup><r><t>{operand}</t></r></sup></sSup>'
+    )
+    assert render_docx_text(node) == f"z^({operand})"

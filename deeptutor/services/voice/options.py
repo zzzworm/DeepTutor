@@ -20,7 +20,7 @@ def is_qwen_audio_tts(model: str) -> bool:
     return model.startswith("qwen-audio-") and "-tts-" in model
 
 
-ISO_LANGUAGES = choices("zh en ja ko de fr es pt it ru ar id".split())
+ISO_LANGUAGES = choices("zh en ja ko de fr es pt it ru ar id tr hu".split())
 VOLC_LANGUAGES = choices(
     "zh-CN en-US ja-JP id-ID es-MX pt-BR de-DE fr-FR ko-KR fil-PH ms-MY th-TH ar-SA it-IT bn-BD el-GR nl-NL ru-RU tr-TR vi-VN pl-PL ro-RO ne-NP uk-UA yue-CN".split()
 )
@@ -136,6 +136,20 @@ def _tts_models(provider: str) -> tuple[list[dict], str]:
             )
             for m in audio_models
         ], "https://help.aliyun.com/zh/model-studio/qwen-tts-voice-list"
+    if provider == "deepseek":
+        return [
+            preset(
+                "deepseek-tts",
+                formats=["wav", "pcm"],
+                voices=choices(["stella", "tide"]),
+                max_input_chars=10000,
+                configuration_note=(
+                    "DeepSeek TTS has two fixed voices (stella, tide) and no speed "
+                    "control; the language is detected from the text. Audio is "
+                    "capped at 10,000 billed characters per request."
+                ),
+            )
+        ], "https://api-docs.deepseek.com/zh-cn/guides/tts/"
     if provider == "gemini":
         return [
             preset(
@@ -148,6 +162,8 @@ def _tts_models(provider: str) -> tuple[list[dict], str]:
                 ),
             )
             for model in [
+                "gemini-3.8-flash-tts",
+                "gemini-3.8-flash-lite-tts",
                 "gemini-2.5-flash-preview-tts",
                 "gemini-2.5-pro-preview-tts",
                 "gemini-3.1-flash-tts-preview",
@@ -168,6 +184,18 @@ def _tts_models(provider: str) -> tuple[list[dict], str]:
                 language_note="Saudi Arabic; enter a voice ID from the provider documentation.",
             ),
         ], "https://console.groq.com/docs/text-to-speech"
+    if provider == "edge":
+        return [
+            preset(
+                "edge-tts",
+                formats=["mp3"],
+                speed={"min": 0.5, "max": 2, "step": 0.05},
+                configuration_note=(
+                    "Free Microsoft Edge read-aloud voices; no API key. Not an official API, "
+                    "so it may be rate limited. Voices look like zh-CN-XiaoxiaoNeural."
+                ),
+            )
+        ], "https://github.com/rany2/edge-tts"
     if provider == "siliconflow":
         siliconflow_model = "FunAudioLLM/CosyVoice2-0.5B"
         return [
@@ -177,6 +205,27 @@ def _tts_models(provider: str) -> tuple[list[dict], str]:
                 language_note="Language follows the text and selected voice. Custom speech: voice IDs are accepted.",
             )
         ], "https://docs.siliconflow.cn/cn/userguide/capabilities/text-to-speech"
+    if provider == "mistral":
+        return [
+            preset(
+                "voxtral-mini-tts-2603",
+                languages=ISO_LANGUAGES,
+                formats=["mp3", "wav", "pcm", "flac", "opus"],
+                language_note="Language follows the text; a reference voice can be supplied as voice_id.",
+            )
+        ], "https://docs.mistral.ai/capabilities/audio/"
+    if provider == "xai":
+        return [
+            preset(
+                "grok-tts",
+                languages=choices(
+                    ["auto", "fr", "en", "de", "es", "it", "pt", "nl", "pl", "ru", "tr"]
+                ),
+                formats=["mp3", "wav", "pcm"],
+                voices=choices(["eve", "ara", "leo", "rex", "sal"]),
+                language_note="xAI auto-detects the language when set to auto.",
+            )
+        ], "https://docs.x.ai/developers/model-capabilities/audio/text-to-speech"
     return [], ""
 
 
@@ -195,12 +244,24 @@ def voice_options(provider: str, service: str) -> dict:
         elif provider == "dashscope":
             fallback = {**deepcopy(models[0]), "id": "", "voices": [], "instructions": False}
             fallback.pop("configuration_note", None)
+        elif provider == "deepseek":
+            fallback = {**deepcopy(models[0]), "id": ""}
         elif provider == "groq":
             fallback = preset("", formats=["wav"])
         elif provider == "xiaomi_mimo":
             fallback = preset("", formats=["wav", "pcm16"], instructions=True)
         elif provider == "gemini":
             fallback = preset("", formats=["wav", "pcm"], instructions=True)
+        elif provider == "edge":
+            fallback = {**deepcopy(models[0]), "id": ""}
+        elif provider == "xai":
+            fallback = preset(
+                "",
+                formats=["mp3", "wav", "pcm"],
+                voices=choices(["eve", "ara", "leo", "rex", "sal"]),
+            )
+        elif provider == "mistral":
+            fallback = preset("", formats=["mp3", "wav", "pcm", "flac", "opus"])
     else:
         ids = {
             "openai": ["gpt-4o-mini-transcribe", "gpt-4o-transcribe", "whisper-1"],
@@ -210,6 +271,8 @@ def voice_options(provider: str, service: str) -> dict:
             "siliconflow": ["FunAudioLLM/SenseVoiceSmall"],
             "dashscope": ["paraformer-realtime-v2"],
             "volcengine_speech": ["bigmodel"],
+            "mistral": ["voxtral-mini-latest", "voxtral-small-latest"],
+            "xai": ["grok-voice-transcribe-2.0"],
         }.get(provider, [])
         languages = VOLC_LANGUAGES if provider == "volcengine_speech" else ISO_LANGUAGES
         if provider == "siliconflow":

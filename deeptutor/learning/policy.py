@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import time
 
+from deeptutor.learning.mastery import compute_mastery
 from deeptutor.learning.models import (
     KnowledgePoint,
     KnowledgeType,
@@ -79,17 +80,49 @@ def gate_threshold(kp_type: KnowledgeType) -> float:
     return QUANTITATIVE_GATE.get(kp_type, 0.9)
 
 
+def independent_outcomes(progress: LearningProgress, kp_id: str) -> list[float]:
+    """Chronological credit of the independent, non-voided attempts on *kp_id*.
+
+    Only this evidence can open a quantitative gate: assisted attempts and
+    targeted completions of a partial answer are practice, not proof.
+    """
+    return [
+        0.5 if attempt.result == "partial" else float(attempt.is_correct)
+        for attempt in progress.quiz_attempts
+        if attempt.knowledge_point_id == kp_id and not attempt.voided and attempt.independent
+    ]
+
+
+def gate_was_cleared(progress: LearningProgress, kp: KnowledgePoint) -> bool:
+    """Whether independent evidence has ever cleared *kp*'s quantitative gate.
+
+    ``mastery_levels`` is the recent quality and keeps moving with every
+    attempt; the pass is a fact about evidence already given (#2458). A later
+    partial or wrong review shortens the review interval through the
+    scheduler instead of sending the learner back to re-learn the objective.
+    Voiding the attempts that earned the pass withdraws it again.
+    """
+    threshold = gate_threshold(kp.type)
+    outcomes = independent_outcomes(progress, kp.id)
+    return any(
+        compute_mastery(outcomes[:count]) >= threshold for count in range(1, len(outcomes) + 1)
+    )
+
+
 def is_assessed_mastered(progress: LearningProgress, kp: KnowledgePoint) -> bool:
     """Whether ``kp`` clears its mastery gate.
 
-    * MEMORY / PROCEDURE: recency-weighted accuracy ≥ the type's threshold.
+    * MEMORY / PROCEDURE: recency-weighted accuracy ≥ the type's threshold,
+      now or at any earlier point of its independent attempt history.
     * CONCEPT / DESIGN: a recorded qualitative pass (``mastery_assess``).
     """
     if not set(kp.required_visual_tasks).issubset(visual_achievements(progress, kp.id)):
         return False
     if kp.type in QUALITATIVE_TYPES:
         return bool(progress.qualitative_mastery.get(kp.id, False))
-    return progress.mastery_levels.get(kp.id, 0.0) >= gate_threshold(kp.type)
+    return progress.mastery_levels.get(kp.id, 0.0) >= gate_threshold(kp.type) or gate_was_cleared(
+        progress, kp
+    )
 
 
 def visual_achievements(progress: LearningProgress, kp_id: str) -> list[str]:
@@ -170,19 +203,34 @@ def objective_status(progress: LearningProgress, kp: KnowledgePoint) -> str:
     """``"mastered"`` | ``"learning"`` | ``"new"`` for one knowledge point."""
     if is_mastered(progress, kp):
         return "mastered"
-    seen = any(a.knowledge_point_id == kp.id for a in progress.quiz_attempts) or (
+    seen = any(a.knowledge_point_id == kp.id and not a.voided for a in progress.quiz_attempts) or (
         kp.id in progress.qualitative_mastery
     )
     return "learning" if seen else "new"
 
 
+def reviewable_tasks(progress: LearningProgress) -> list[ReviewTask]:
+    """Scheduled items for objectives that have cleared the mastery gate.
+
+    Failed attempts can also carry retry schedules, but review mode is limited
+    to work the learner has already mastered.
+    """
+    mastered_ids = {
+        kp.id
+        for module in progress.modules
+        for kp in module.knowledge_points
+        if is_mastered(progress, kp)
+    }
+    return [task for task in progress.review_queue if task.knowledge_point_id in mastered_ids]
+
+
 def due_reviews(progress: LearningProgress, *, now: float | None = None) -> list[ReviewTask]:
-    """Spaced-repetition tasks whose ``due_at`` has passed, highest forgetting
+    """Mastered spaced-repetition tasks whose ``due_at`` has passed, highest forgetting
     risk first. Pure read over ``progress.review_queue`` (built by the scheduler)."""
     from deeptutor.learning.scheduler import review_sort_key
 
     moment = time.time() if now is None else now
-    due = [task for task in progress.review_queue if task.due_at <= moment]
+    due = [task for task in reviewable_tasks(progress) if task.due_at <= moment]
     due.sort(key=lambda task: review_sort_key(task, now=moment))
     return due
 
@@ -438,9 +486,9 @@ def _review_report(
     if state is None:
         return None
     task = next((item for item in progress.review_queue if item.knowledge_point_id == kp_id), None)
-    from deeptutor.learning.scheduler import SpacedRepetitionScheduler
+    from deeptutor.learning.review_strategy import scheduler_for_progress
 
-    scheduler = SpacedRepetitionScheduler()
+    scheduler = scheduler_for_progress(progress)
     recall = scheduler.retrievability(state, now=now)
     risk = (
         task.forgetting_risk
@@ -491,13 +539,14 @@ def objective_report(
         {
             "question_id": attempt.question_id,
             "is_correct": attempt.is_correct,
+            "result": attempt.result,
             "independent": attempt.independent,
             "answer": str(attempt.user_answer or ""),
             "error_type": attempt.error_type.value if attempt.error_type else "",
             "at": attempt.timestamp,
         }
         for attempt in progress.quiz_attempts
-        if attempt.knowledge_point_id == kp_id
+        if attempt.knowledge_point_id == kp_id and not attempt.voided
     ]
     state = progress.repetition_states.get(kp_id)
     due_at = next(

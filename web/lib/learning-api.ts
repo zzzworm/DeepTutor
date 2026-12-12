@@ -234,6 +234,7 @@ export async function fetchProgressEvents(
 // Mirrors deeptutor/learning/policy.py objective_report.
 
 export interface ObjectiveAttempt {
+  result?: LearningEvidence["result"];
   independent?: boolean;
   question_id: string;
   prompt: string;
@@ -484,6 +485,27 @@ export interface TopicReview {
 export interface MasteryReviewSettings {
   desired_retention: number;
   scope: "path";
+  strategy?: ReviewStrategy | null;
+}
+
+export type ReviewIntervalType = "memory" | "concept" | "procedure" | "design";
+
+export interface ReviewStrategy {
+  template_id: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  desired_retention: number | null;
+  intervals: Record<ReviewIntervalType, number[]>;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ReviewStrategyInput {
+  name: string;
+  description?: string;
+  desired_retention?: number | null;
+  intervals: Record<ReviewIntervalType, number[]>;
 }
 
 export interface MasteryTopic extends LearningOrigin {
@@ -679,6 +701,81 @@ export function updateMasteryReviewSettings(
   );
 }
 
+export function fetchMasteryReviewStrategies(
+  init?: RequestInit,
+): Promise<{ strategies: ReviewStrategy[] }> {
+  return masteryJson(
+    "/api/mastery-paths/review-strategies",
+    init,
+    "load review strategies",
+  );
+}
+
+export function createMasteryReviewStrategy(
+  input: ReviewStrategyInput,
+): Promise<ReviewStrategy> {
+  return masteryJson("/api/mastery-paths/review-strategies", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  }, "create review strategy");
+}
+
+export function updateMasteryReviewStrategy(
+  templateId: string,
+  input: ReviewStrategyInput,
+): Promise<ReviewStrategy> {
+  return masteryJson(
+    `/api/mastery-paths/review-strategies/${encodeURIComponent(templateId)}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
+    "update review strategy",
+  );
+}
+
+export function duplicateMasteryReviewStrategy(
+  templateId: string,
+  name: string,
+): Promise<ReviewStrategy> {
+  return masteryJson(
+    `/api/mastery-paths/review-strategies/${encodeURIComponent(templateId)}/duplicate`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    },
+    "duplicate review strategy",
+  );
+}
+
+export function deleteMasteryReviewStrategy(
+  templateId: string,
+): Promise<{ deleted: boolean }> {
+  return masteryJson(
+    `/api/mastery-paths/review-strategies/${encodeURIComponent(templateId)}`,
+    { method: "DELETE" },
+    "delete review strategy",
+  );
+}
+
+export function bindMasteryReviewStrategy(
+  pathId: string,
+  templateId: string,
+): Promise<MasteryTopic> {
+  return masteryJson(
+    `/api/mastery-paths/topics/${encodeURIComponent(pathId)}/review-strategy`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ template_id: templateId }),
+    },
+    "update review strategy",
+  );
+}
+
 /** Change what a conversation is doing, from the learner's own mode buttons. */
 export async function setMasterySessionMode(
   pathId: string,
@@ -728,15 +825,38 @@ export function createMasteryTopic(
 export function updateMasteryTopicMap(
   pathId: string,
   modules: ModuleInit[],
+  expectedRevision: number,
 ): Promise<MasteryTopic> {
   return masteryJson(
     `/api/mastery-paths/topics/${encodeURIComponent(pathId)}/map`,
     {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ modules }),
+      body: JSON.stringify({ modules, expected_revision: expectedRevision }),
     },
     "update route",
+  );
+}
+
+/**
+ * Replace the materials an existing goal teaches from.
+ *
+ * The goal row is server-owned and is not sent; everything else is the
+ * learner's list. The outline and mastery evidence are untouched.
+ */
+export function updateMasteryTopicSources(
+  pathId: string,
+  sources: TopicSourceInput[],
+  expectedRevision?: number,
+): Promise<MasteryTopic> {
+  return masteryJson(
+    `/api/mastery-paths/topics/${encodeURIComponent(pathId)}/sources`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sources, expected_revision: expectedRevision }),
+    },
+    "update materials",
   );
 }
 

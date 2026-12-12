@@ -55,12 +55,10 @@ export const MASTERY_MODE_LABELS: Record<MasteryMode, string> = {
 export function masterySessionRoute(
   pathId: string,
   mode: MasteryMode,
-  courseId = "",
   workspaceId?: string,
 ): string {
   const params = new URLSearchParams();
   if (mode !== DEFAULT_MASTERY_MODE) params.set("mode", mode);
-  if (courseId) params.set("course", courseId);
   return masterySessionsRoute(pathId, params, workspaceId);
 }
 
@@ -74,7 +72,13 @@ export function masterySessionRoute(
  * request; arriving at an empty screen and being asked to phrase it again
  * would be the product forgetting what it was just told.
  */
-export const MASTERY_OPENING_SCOPE = "mastery_opening";
+export function masteryOpeningScope(
+  pathId: string,
+  mode: MasteryMode,
+  workspaceId?: string,
+): string {
+  return `mastery_opening:${masterySessionRoute(pathId, mode, workspaceId)}`;
+}
 
 /**
  * The message a hand-off sends on the learner's behalf when it opens a
